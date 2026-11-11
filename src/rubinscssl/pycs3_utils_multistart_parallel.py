@@ -1303,7 +1303,6 @@ def run_pycs3_mocks(
                 destpath=destpath,
                 nworkers=workers_used,
                 max_work_units=int(npkl),
-                keepopt=False,
                 base_seed=int(base_seed),
             )
         caught_warnings.extend(run_warnings)
