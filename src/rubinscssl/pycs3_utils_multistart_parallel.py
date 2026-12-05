@@ -37,8 +37,30 @@ import warnings
 
 import numpy as np
 import pandas as pd
+from scipy.stats import median_abs_deviation
+
+from tdpy.numerics import robust_scatter
 
 from .curve_features import (
+    assess_delay_recovery as _assess_delay_recovery,
+    passes_mock_diagnostics as _passes_mock_diagnostics,
+    finalize_run_result,
+    record_run_failure,
+    initial_fit_result,
+    initial_mock_result,
+    make_matched_curve_pair,
+    prepare_matched_curve_inputs,
+    matched_curve_samples,
+    curve_sampling_diagnostics,
+    matched_curve_diagnostics,
+    root_mean_square,
+    mock_pairwise_delays,
+    mock_result_counts,
+    mock_delay_percentiles,
+    mock_catastrophic_fraction,
+    mock_delay_summary,
+    valid_curve_samples,
+    aligned_curve_arrays,
     _curve_arrays,
     _finite_float,
     _nullable_bool,
@@ -95,21 +117,9 @@ def make_pycs3_curve_sets(
     to attempt a two-curve delay fit.
     """
 
-    times = np.asarray(times, dtype=float)
-    model_magnitudes = np.asarray(model_magnitudes, dtype=float)
-    observed_magnitudes = np.asarray(observed_magnitudes, dtype=float)
-    magnitude_errors = np.asarray(magnitude_errors, dtype=float)
-
-    expected_shape = (len(times), 2)
-    for name, array in {
-        "model_magnitudes": model_magnitudes,
-        "observed_magnitudes": observed_magnitudes,
-        "magnitude_errors": magnitude_errors,
-    }.items():
-        if array.shape != expected_shape:
-            raise ValueError(
-                f"{name} has shape {array.shape}; expected {expected_shape}."
-            )
+    times, model_magnitudes, observed_magnitudes, magnitude_errors = prepare_matched_curve_inputs(
+        times, model_magnitudes, observed_magnitudes, magnitude_errors,
+    )
 
     ideal_model_lcs: list[Any] = []
     observed_lcs: list[Any] = []
@@ -120,24 +130,9 @@ def make_pycs3_curve_sets(
         observed_mag = observed_magnitudes[:, image_index]
         mag_error = magnitude_errors[:, image_index]
 
-        valid = (
-            np.isfinite(times)
-            & np.isfinite(model_mag)
-            & np.isfinite(observed_mag)
-            & np.isfinite(mag_error)
-            & (mag_error > 0.0)
+        valid_times, valid_model_mag, valid_observed_mag, valid_mag_error = matched_curve_samples(
+            times, model_mag, observed_mag, mag_error,
         )
-
-        valid_times = times[valid]
-        valid_model_mag = model_mag[valid]
-        valid_observed_mag = observed_mag[valid]
-        valid_mag_error = mag_error[valid]
-
-        order = np.argsort(valid_times)
-        valid_times = valid_times[order]
-        valid_model_mag = valid_model_mag[order]
-        valid_observed_mag = valid_observed_mag[order]
-        valid_mag_error = valid_mag_error[order]
 
         if len(valid_times) < int(minimum_points):
             raise ValueError(
@@ -145,42 +140,18 @@ def make_pycs3_curve_sets(
                 f"at least {minimum_points} are required to construct the curve."
             )
 
-        ideal_model_lcs.append(
-            pycs3.gen.lc_func.factory(
-                valid_times,
-                valid_model_mag,
-                valid_mag_error,
-                telescopename=telescope_name,
-                object=image_name,
-                verbose=False,
-            )
+        ideal_lc, observed_lc = make_matched_curve_pair(
+            valid_times, valid_model_mag, valid_observed_mag, valid_mag_error,
+            factory=pycs3.gen.lc_func.factory, telescope_name=telescope_name,
+            ideal_name=image_name, observed_name=image_name,
         )
-        observed_lcs.append(
-            pycs3.gen.lc_func.factory(
-                valid_times,
-                valid_observed_mag,
-                valid_mag_error,
-                telescopename=telescope_name,
-                object=image_name,
-                verbose=False,
-            )
-        )
+        ideal_model_lcs.append(ideal_lc)
+        observed_lcs.append(observed_lc)
 
-        diagnostics[f"n_valid_{image_name}"] = int(len(valid_times))
-        diagnostics[f"n_removed_{image_name}"] = int(len(times) - len(valid_times))
-        diagnostics[f"median_error_{image_name}"] = float(
-            np.median(valid_mag_error)
-        )
-        if len(valid_times) >= 2:
-            diagnostics[f"baseline_{image_name}"] = float(
-                valid_times[-1] - valid_times[0]
-            )
-            diagnostics[f"median_cadence_{image_name}"] = float(
-                np.median(np.diff(valid_times))
-            )
-        else:
-            diagnostics[f"baseline_{image_name}"] = np.nan
-            diagnostics[f"median_cadence_{image_name}"] = np.nan
+        diagnostics.update(matched_curve_diagnostics(
+            times, valid_times, valid_mag_error, image_name, parallel=True,
+            sampling_diagnostics=curve_sampling_diagnostics,
+        ))
 
     pycs3.gen.mrg.colourise(ideal_model_lcs)
     pycs3.gen.mrg.colourise(observed_lcs)
@@ -265,17 +236,8 @@ def _validate_dual_lcs(lcs) -> dict[str, Any]:
     diagnostics: dict[str, Any] = {}
     for index, label in enumerate(("A", "B")):
         lc = lcs[index]
-        times = np.asarray(lc.jds, dtype=float)
-        mags = np.asarray(lc.mags, dtype=float)
-        errors = np.asarray(lc.magerrs, dtype=float)
-        if not (len(times) == len(mags) == len(errors)):
-            raise ValueError(f"Curve {label} has inconsistent array lengths.")
-        valid = (
-            np.isfinite(times)
-            & np.isfinite(mags)
-            & np.isfinite(errors)
-            & (errors > 0.0)
-        )
+        times, mags, errors = aligned_curve_arrays(lc, label)
+        valid = valid_curve_samples(times, mags, errors)
         diagnostics[f"n_{label}"] = int(len(times))
         diagnostics[f"n_valid_{label}"] = int(np.sum(valid))
         diagnostics[f"object_{label}"] = str(getattr(lc, "object", label))
@@ -448,7 +410,7 @@ def _select_multistart_index(
         cluster_metrics = metrics[indices]
         finite = cluster_metrics[np.isfinite(cluster_metrics)]
         median_metric = float(np.median(finite)) if finite.size else np.inf
-        spread = float(np.median(np.abs(delays[indices] - np.median(delays[indices]))))
+        spread = float(robust_scatter(delays[indices], scale=1.0, nan_policy='propagate'))
         return (-float(len(indices)), median_metric, spread)
 
     winning_cluster = min(clusters, key=cluster_rank)
@@ -619,23 +581,7 @@ def safe_run_pycs3_dual(
     """Run one single-start estimator and always return a structured record."""
 
     start = perf_counter()
-    result: dict[str, Any] = {
-        "estimator": str(estimator_name),
-        "optimizer_mode": "single_start",
-        "status": "not_started",
-        "converged": False,
-        "delay": np.nan,
-        "timeshift_A": np.nan,
-        "timeshift_B": np.nan,
-        "fit_metric": np.nan,
-        "warning_count": 0,
-        "warnings": [],
-        "failure_stage": None,
-        "exception_type": None,
-        "exception_message": None,
-        "traceback": None,
-        "runtime_seconds": np.nan,
-    }
+    result: dict[str, Any] = initial_fit_result(estimator_name, optimizer_mode='single_start')
     caught_warnings: list[Any] = []
     stage = "validation"
 
@@ -682,19 +628,10 @@ def safe_run_pycs3_dual(
             result["optimizer_output"] = optimizer_output
 
     except Exception as exc:
-        result.update(
-            status=f"{stage}_failed",
-            failure_stage=stage,
-            exception_type=type(exc).__name__,
-            exception_message=str(exc),
-            traceback=traceback.format_exc(limit=10),
-        )
+        record_run_failure(result, exc, stage, format_traceback=lambda limit: traceback.format_exc(limit=limit),
+                   traceback_limit=10)
     finally:
-        result["warnings"] = [
-            f"{item.category.__name__}: {item.message}" for item in caught_warnings
-        ]
-        result["warning_count"] = len(result["warnings"])
-        result["runtime_seconds"] = perf_counter() - start
+        finalize_run_result(result, caught_warnings, start, lambda: perf_counter())
 
     return result
 
@@ -723,34 +660,10 @@ def safe_run_pycs3_dual_multistart(
     """
 
     start = perf_counter()
-    result: dict[str, Any] = {
-        "estimator": str(estimator_name),
-        "optimizer_mode": "multistart",
-        "status": "not_started",
-        "converged": False,
-        "delay": np.nan,
-        "timeshift_A": np.nan,
-        "timeshift_B": np.nan,
-        "fit_metric": np.nan,
-        "maximum_shift": float(maximum_shift),
-        "number_of_starts_requested": int(number_of_starts),
-        "number_of_starts_converged": 0,
-        "selected_start_delay": np.nan,
-        "selected_candidate_delay": np.nan,
-        "selection_mode_requested": str(selection_mode),
-        "selection_mode_used": None,
-        "candidate_start_delays": [],
-        "candidate_delays": [],
-        "candidate_fit_metrics": [],
-        "candidate_statuses": [],
-        "warning_count": 0,
-        "warnings": [],
-        "failure_stage": None,
-        "exception_type": None,
-        "exception_message": None,
-        "traceback": None,
-        "runtime_seconds": np.nan,
-    }
+    result: dict[str, Any] = initial_fit_result(
+        estimator_name, optimizer_mode='multistart', maximum_shift=maximum_shift,
+        number_of_starts=number_of_starts, selection_mode=selection_mode,
+    )
     stage = "validation"
 
     try:
@@ -815,13 +728,8 @@ def safe_run_pycs3_dual_multistart(
             result["optimizer_output"] = outcome.optimizer_output
 
     except Exception as exc:
-        result.update(
-            status=f"{stage}_failed",
-            failure_stage=stage,
-            exception_type=type(exc).__name__,
-            exception_message=str(exc),
-            traceback=traceback.format_exc(limit=10),
-        )
+        record_run_failure(result, exc, stage, format_traceback=lambda limit: traceback.format_exc(limit=limit),
+                   traceback_limit=10)
     finally:
         result["runtime_seconds"] = perf_counter() - start
 
@@ -837,38 +745,8 @@ def assess_delay_recovery(
 ) -> dict[str, Any]:
     """Compare a returned delay with known simulation truth."""
 
-    assessment = {
-        "assessable": False,
-        "true_delay": float(true_delay),
-        "delay_error": np.nan,
-        "absolute_delay_error": np.nan,
-        "relative_delay_error": np.nan,
-        "tolerance": np.nan,
-        "accurate": False,
-    }
-    if not run_result.get("converged", False):
-        return assessment
-
-    estimated = float(run_result.get("delay", np.nan))
-    truth = float(true_delay)
-    if not np.all(np.isfinite([estimated, truth])):
-        return assessment
-
-    error = estimated - truth
-    absolute_error = abs(error)
-    tolerance = max(
-        float(absolute_tolerance),
-        float(relative_tolerance) * abs(truth),
-    )
-    assessment.update(
-        assessable=True,
-        delay_error=float(error),
-        absolute_delay_error=float(absolute_error),
-        relative_delay_error=(absolute_error / abs(truth) if truth != 0.0 else np.nan),
-        tolerance=float(tolerance),
-        accurate=bool(absolute_error <= tolerance),
-    )
-    return assessment
+    return _assess_delay_recovery(run_result, true_delay, absolute_tolerance=absolute_tolerance,
+                                  relative_tolerance=relative_tolerance, require_delay=False)
 
 
 def pycs_signed_delay_from_arrival_times(
@@ -1147,52 +1025,11 @@ def run_pycs3_mocks(
     result_directory = destpath / f"sims_{simset}_opt_{optset}"
     requested_mocks = int(n) * int(npkl)
 
-    result: dict[str, Any] = {
-        "estimator": str(estimator_name),
-        "simset": str(simset),
-        "optset": str(optset),
-        "status": "not_started",
-        "mockable": False,
-        "calibrated": False,
-        "failure_stage": None,
-        "n_requested": requested_mocks,
-        "n_returned": 0,
-        "n_finite": 0,
-        "n_failed_or_missing": requested_mocks,
-        "failure_fraction": 1.0,
-        "median_bias": np.nan,
-        "mean_bias": np.nan,
-        "random_error": np.nan,
-        "total_error": np.nan,
-        "rmse": np.nan,
-        "error_p16": np.nan,
-        "error_p50": np.nan,
-        "error_p84": np.nan,
-        "measured_delay_p16": np.nan,
-        "measured_delay_p50": np.nan,
-        "measured_delay_p84": np.nan,
-        "true_delay_p16": np.nan,
-        "true_delay_p50": np.nan,
-        "true_delay_p84": np.nan,
-        "catastrophic_threshold_days": catastrophic_threshold_days,
-        "catastrophic_threshold_percentage": catastrophic_threshold_percentage,
-        "catastrophic_fraction": np.nan,
-        "n_valid_A": 0,
-        "n_valid_B": 0,
-        "fitted_timeshift_A": np.nan,
-        "fitted_timeshift_B": np.nan,
-        "fitted_delay": np.nan,
-        "nworkers_requested": int(nworkers),
-        "nworkers_used": 0,
-        "warning_count": 0,
-        "warnings": [],
-        "exception_type": None,
-        "exception_message": None,
-        "traceback": None,
-        "simulation_directory": str(simulation_directory),
-        "result_directory": str(result_directory),
-        "runtime_seconds": np.nan,
-    }
+    result: dict[str, Any] = initial_mock_result(
+        estimator_name, simset, optset, requested_mocks,
+        catastrophic_threshold_days, catastrophic_threshold_percentage,
+        simulation_directory, result_directory, nworkers=nworkers,
+    )
 
     caught_warnings: list[Any] = []
     work_lcs = None
@@ -1327,76 +1164,22 @@ def run_pycs3_mocks(
                 f"Expected true shift array (N, 2); got {true_shifts.shape}."
             )
 
-        n_common = min(measured_shifts.shape[0], true_shifts.shape[0])
-        measured_delays = (
-            measured_shifts[:n_common, 1] - measured_shifts[:n_common, 0]
-        )
-        true_delays = true_shifts[:n_common, 1] - true_shifts[:n_common, 0]
-        delay_errors = measured_delays - true_delays
-        finite = (
-            np.isfinite(measured_delays)
-            & np.isfinite(true_delays)
-            & np.isfinite(delay_errors)
+        measured_delays, true_delays, delay_errors, finite = mock_pairwise_delays(
+            measured_shifts, true_shifts,
         )
         finite_measured = measured_delays[finite]
         finite_true = true_delays[finite]
         finite_errors = delay_errors[finite]
-        n_finite = int(np.sum(finite))
-        n_failed_or_missing = max(0, requested_mocks - n_finite)
-        result.update(
-            n_returned=int(n_common),
-            n_finite=n_finite,
-            n_failed_or_missing=n_failed_or_missing,
-            failure_fraction=n_failed_or_missing / requested_mocks,
-        )
-        if n_finite == 0:
+        counts = mock_result_counts(finite, len(measured_delays), requested_mocks)
+        result.update(counts)
+        if counts['n_finite'] == 0:
             result.update(status="no_finite_mock_results", failure_stage=stage)
             return result
 
-        error_p16, error_p50, error_p84 = np.percentile(
-            finite_errors, [16.0, 50.0, 84.0]
-        )
-        measured_p16, measured_p50, measured_p84 = np.percentile(
-            finite_measured, [16.0, 50.0, 84.0]
-        )
-        true_p16, true_p50, true_p84 = np.percentile(
-            finite_true, [16.0, 50.0, 84.0]
-        )
-        median_bias = float(error_p50)
-        random_error = float(0.5 * (error_p84 - error_p16))
-        total_error = float(np.hypot(random_error, median_bias))
-        
-        if catastrophic_threshold_days or catastrophic_threshold_percentage is None:
-            catastrophic_fraction = np.nan
-        else:
-            catastrophic_threshold = np.maximum(
-                float(catastrophic_threshold_days),
-                float(catastrophic_threshold_percentage) * np.abs(true_delays),
-            )
-
-            catastrophic_fraction = np.mean(
-                np.abs(delay_errors) > catastrophic_threshold
-            )
-
-        result.update(
-            status="success",
-            calibrated=True,
-            median_bias=median_bias,
-            mean_bias=float(np.mean(finite_errors)),
-            random_error=random_error,
-            total_error=total_error,
-            rmse=float(np.sqrt(np.mean(finite_errors**2))),
-            error_p16=float(error_p16),
-            error_p50=float(error_p50),
-            error_p84=float(error_p84),
-            measured_delay_p16=float(measured_p16),
-            measured_delay_p50=float(measured_p50),
-            measured_delay_p84=float(measured_p84),
-            true_delay_p16=float(true_p16),
-            true_delay_p50=float(true_p50),
-            true_delay_p84=float(true_p84),
-            catastrophic_fraction=catastrophic_fraction,
-        )
+        result.update(mock_delay_summary(
+            finite_errors, finite_measured, finite_true,
+            catastrophic_threshold_days, catastrophic_threshold_percentage, parallel=True,
+        ))
 
         if keep_runresults:
             result.update(
@@ -1414,19 +1197,10 @@ def run_pycs3_mocks(
             )
 
     except Exception as exc:
-        result.update(
-            status=f"{stage}_failed",
-            failure_stage=stage,
-            exception_type=type(exc).__name__,
-            exception_message=str(exc),
-            traceback=traceback.format_exc(limit=12),
-        )
+        record_run_failure(result, exc, stage, format_traceback=lambda limit: traceback.format_exc(limit=limit),
+                   traceback_limit=12)
     finally:
-        result["warnings"] = [
-            f"{item.category.__name__}: {item.message}" for item in caught_warnings
-        ]
-        result["warning_count"] = len(result["warnings"])
-        result["runtime_seconds"] = perf_counter() - start_time
+        finalize_run_result(result, caught_warnings, start_time, lambda: perf_counter())
 
     return result
 
@@ -1440,17 +1214,6 @@ def passes_mock_diagnostics(
 ) -> bool:
     """Truth-independent gate from diagnostic to production mocks."""
 
-    if mock_result.get("status") != "success":
-        return False
-    if int(mock_result.get("n_finite", 0)) < int(minimum_finite):
-        return False
-    if float(mock_result.get("failure_fraction", np.inf)) > float(
-        maximum_failure_fraction
-    ):
-        return False
-    catastrophic = mock_result.get("catastrophic_fraction", np.nan)
-    if np.isfinite(catastrophic) and float(catastrophic) > float(
-        maximum_catastrophic_fraction
-    ):
-        return False
-    return True
+    return _passes_mock_diagnostics(mock_result, minimum_finite=minimum_finite,
+                                    maximum_failure_fraction=maximum_failure_fraction,
+                                    maximum_catastrophic_fraction=maximum_catastrophic_fraction, coerce=True)

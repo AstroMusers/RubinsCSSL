@@ -2,15 +2,12 @@ from __future__ import annotations
 
 import os
 from platform import system
-from typing import Any
 import pickle
 
 import numpy as np
 import pycs3.gen.lc_func
 import pycs3.gen.mrg
-import pycs3.gen.lc_func
 import pycs3.spl.topopt
-import pycs3.gen.mrg
 import pycs3.gen.splml
 import pycs3.regdiff.multiopt
 import pycs3.regdiff.rslc
@@ -33,11 +30,32 @@ import logging
 
 from collections.abc import Mapping, Sequence
 import pandas as pd
+from tdpy.numerics import quadrature_pair
 
 from .curve_features import (
+    assess_delay_recovery as _assess_delay_recovery,
+    passes_mock_diagnostics as _passes_mock_diagnostics,
+    finalize_run_result,
+    record_run_failure,
+    initial_fit_result,
+    initial_mock_result,
+    make_matched_curve_pair,
+    prepare_matched_curve_inputs,
+    matched_curve_samples,
+    curve_sampling_diagnostics,
+    matched_curve_diagnostics,
+    root_mean_square,
+    mock_pairwise_delays,
+    mock_result_counts,
+    mock_delay_percentiles,
+    mock_catastrophic_fraction,
+    mock_delay_summary,
+    valid_curve_samples,
+    aligned_curve_arrays,
     _curve_arrays,
     _finite_float,
     _nullable_bool,
+    _summarize_filtered_curve,
     _summarize_curve,
     build_light_curve_feature_table_from_lcs,
     flatten_baseline_results,
@@ -76,27 +94,12 @@ def make_pycs3_curve_sets(
     performances can be compared directly.
     """
 
-    times = np.asarray(times, dtype=float)
-    model_magnitudes = np.asarray(model_magnitudes, dtype=float)
-    observed_magnitudes = np.asarray(observed_magnitudes, dtype=float)
-    magnitude_errors = np.asarray(magnitude_errors, dtype=float)
-
-    expected_shape = (len(times), 2)
-
-    for name, array in {
-        "model_magnitudes": model_magnitudes,
-        "observed_magnitudes": observed_magnitudes,
-        "magnitude_errors": magnitude_errors,
-    }.items():
-        if array.shape != expected_shape:
-            raise ValueError(
-                f"{name} has shape {array.shape}; expected {expected_shape}."
-            )
+    times, model_magnitudes, observed_magnitudes, magnitude_errors = prepare_matched_curve_inputs(
+        times, model_magnitudes, observed_magnitudes, magnitude_errors,
+    )
 
     ideal_model_lcs = []
     observed_lcs = []
-
-    realized_magnitudes = np.full_like(model_magnitudes, np.nan)
 
     diagnostics = {}
 
@@ -105,71 +108,23 @@ def make_pycs3_curve_sets(
         observed_mag = observed_magnitudes[:, image_index]
         mag_error = magnitude_errors[:, image_index]
 
-        # Requiring observed_mag to be finite makes the model and observed
-        # analyses use exactly the same detected epochs.
-        valid = (
-            np.isfinite(times)
-            & np.isfinite(model_mag)
-            & np.isfinite(observed_mag)
-            & np.isfinite(mag_error)
-            & (mag_error > 0.0)
+        valid_times, valid_model_mag, valid_observed_mag, valid_mag_error = matched_curve_samples(
+            times, model_mag, observed_mag, mag_error,
         )
 
-        valid_times = times[valid]
-        valid_model_mag = model_mag[valid]
-        valid_observed_mag = observed_mag[valid]
-        valid_mag_error = mag_error[valid]
-
-        order = np.argsort(valid_times)
-
-        valid_times = valid_times[order]
-        valid_model_mag = valid_model_mag[order]
-        valid_observed_mag = valid_observed_mag[order]
-        valid_mag_error = valid_mag_error[order]
-
-        original_indices = np.flatnonzero(valid)[order]
-
-        ideal_lc = pycs3.gen.lc_func.factory(
-            valid_times,
-            valid_model_mag,
-            valid_mag_error,
-            telescopename=telescope_name,
-            object=f"{image_name}_model_ideal",
-            verbose=False,
-        )
-
-
-        observed_lc = pycs3.gen.lc_func.factory(
-            valid_times,
-            valid_observed_mag,
-            valid_mag_error,
-            telescopename=telescope_name,
-            object=image_name,
-            verbose=False,
+        ideal_lc, observed_lc = make_matched_curve_pair(
+            valid_times, valid_model_mag, valid_observed_mag, valid_mag_error,
+            factory=pycs3.gen.lc_func.factory, telescope_name=telescope_name,
+            ideal_name=f"{image_name}_model_ideal", observed_name=image_name,
         )
 
         ideal_model_lcs.append(ideal_lc)
         observed_lcs.append(observed_lc)
 
-        diagnostics[f"n_valid_{image_name}"] = len(valid_times)
-        diagnostics[f"n_removed_{image_name}"] = len(times) - len(valid_times)
-
-        if len(valid_times) >= 2:
-            diagnostics[f"baseline_{image_name}"] = (
-                valid_times[-1] - valid_times[0]
-            )
-            diagnostics[f"median_cadence_{image_name}"] = np.median(
-                np.diff(valid_times)
-            )
-        else:
-            diagnostics[f"baseline_{image_name}"] = np.nan
-            diagnostics[f"median_cadence_{image_name}"] = np.nan
-
-        diagnostics[f"median_error_{image_name}"] = (
-            np.median(valid_mag_error)
-            if len(valid_mag_error) > 0
-            else np.nan
-        )
+        diagnostics.update(matched_curve_diagnostics(
+            times, valid_times, valid_mag_error, image_name,
+            sampling_diagnostics=curve_sampling_diagnostics,
+        ))
 
     for curve_set in (
         ideal_model_lcs,
@@ -246,26 +201,7 @@ def safe_run_pycs3_dual(
     start_time = perf_counter()
     optimizer_kwargs = dict(optimizer_kwargs or {})
 
-    result = {
-        "estimator": str(estimator_name),
-        "status": "not_started",
-        "converged": False,
-        "delay": np.nan,
-        "timeshift_A": np.nan,
-        "timeshift_B": np.nan,
-        "fit_metric": np.nan,
-        "n_A": 0,
-        "n_B": 0,
-        "n_valid_A": 0,
-        "n_valid_B": 0,
-        "warning_count": 0,
-        "warnings": [],
-        "failure_stage": None,
-        "exception_type": None,
-        "exception_message": None,
-        "traceback": None,
-        "runtime_seconds": np.nan,
-    }
+    result = initial_fit_result(estimator_name)
 
     caught_warnings = []
     work_lcs = None
@@ -290,25 +226,9 @@ def safe_run_pycs3_dual(
         for index, label in enumerate(labels):
             lc = lcs[index]
 
-            times = np.asarray(lc.jds, dtype=float)
-            magnitudes = np.asarray(lc.mags, dtype=float)
-            errors = np.asarray(lc.magerrs, dtype=float)
+            times, magnitudes, errors = aligned_curve_arrays(lc, label, detailed_error=True)
 
-            if not (
-                len(times) == len(magnitudes) == len(errors)
-            ):
-                raise ValueError(
-                    f"Curve {label} has inconsistent array lengths: "
-                    f"times={len(times)}, magnitudes={len(magnitudes)}, "
-                    f"errors={len(errors)}."
-                )
-
-            valid = (
-                np.isfinite(times)
-                & np.isfinite(magnitudes)
-                & np.isfinite(errors)
-                & (errors > 0.0)
-            )
+            valid = valid_curve_samples(times, magnitudes, errors)
 
             result[f"n_{label}"] = int(len(times))
             result[f"n_valid_{label}"] = int(np.sum(valid))
@@ -437,19 +357,11 @@ def safe_run_pycs3_dual(
             result["optimizer_output"] = optimizer_output
 
     except Exception as exc:
-        result["status"] = f"{stage}_failed"
-        result["failure_stage"] = stage
-        result["exception_type"] = type(exc).__name__
-        result["exception_message"] = str(exc)
-        result["traceback"] = traceback.format_exc(limit=8)
+        record_run_failure(result, exc, stage, format_traceback=lambda limit: traceback.format_exc(limit=limit),
+                           traceback_limit=8, sequential=True)
 
     finally:
-        result["warnings"] = [
-            f"{item.category.__name__}: {item.message}"
-            for item in caught_warnings
-        ]
-        result["warning_count"] = len(result["warnings"])
-        result["runtime_seconds"] = perf_counter() - start_time
+        finalize_run_result(result, caught_warnings, start_time, lambda: perf_counter())
 
     return result
 
@@ -464,49 +376,8 @@ def assess_delay_recovery(
     Compare a returned PyCS3 delay with the known simulation delay.
     """
 
-    assessment = {
-        "assessable": False,
-        "true_delay": float(true_delay),
-        "delay_error": np.nan,
-        "absolute_delay_error": np.nan,
-        "relative_delay_error": np.nan,
-        "tolerance": np.nan,
-        "accurate": False,
-        
-    }
-
-    if not run_result.get("converged", False):
-        return assessment
-
-    estimated_delay = float(run_result["delay"])
-    true_delay = float(true_delay)
-
-    if not np.isfinite(estimated_delay) or not np.isfinite(true_delay):
-        return assessment
-
-    error = estimated_delay - true_delay
-    absolute_error = abs(error)
-
-    tolerance = max(
-        float(absolute_tolerance),
-        float(relative_tolerance) * abs(true_delay),
-    )
-
-    if true_delay != 0.0:
-        relative_error = absolute_error / abs(true_delay)
-    else:
-        relative_error = np.nan
-
-    assessment.update(
-        assessable=True,
-        delay_error=error,
-        absolute_delay_error=absolute_error,
-        relative_delay_error=relative_error,
-        tolerance=tolerance,
-        accurate=absolute_error <= tolerance,
-    )
-
-    return assessment
+    return _assess_delay_recovery(run_result, true_delay, absolute_tolerance=absolute_tolerance,
+                                  relative_tolerance=relative_tolerance, require_delay=True)
 
 def run_spline_multistart(
     lcs,
@@ -699,54 +570,9 @@ def run_pycs3_mocks(
 
     requested_mocks = int(n) * int(npkl)
 
-    result = {
-        "estimator": str(estimator_name),
-        "simset": str(simset),
-        "optset": str(optset),
-        "status": "not_started",
-        "mockable": False,
-        "calibrated": False,
-        "failure_stage": None,
-        "n_requested": requested_mocks,
-        "n_returned": 0,
-        "n_finite": 0,
-        "n_failed_or_missing": requested_mocks,
-        "failure_fraction": 1.0,
-        "median_bias": np.nan,
-        "mean_bias": np.nan,
-        "random_error": np.nan,
-        "total_error": np.nan,
-        "rmse": np.nan,
-        "error_p16": np.nan,
-        "error_p50": np.nan,
-        "error_p84": np.nan,
-        "measured_delay_p16": np.nan,
-        "measured_delay_p50": np.nan,
-        "measured_delay_p84": np.nan,
-        "true_delay_p16": np.nan,
-        "true_delay_p50": np.nan,
-        "true_delay_p84": np.nan,
-        "catastrophic_threshold_days": (
-            catastrophic_threshold_days
-        ),
-        "catastrophic_threshold_percentage": (
-            catastrophic_threshold_percentage
-        ),
-        "catastrophic_fraction": np.nan,
-        "n_valid_A": 0,
-        "n_valid_B": 0,
-        "fitted_timeshift_A": np.nan,
-        "fitted_timeshift_B": np.nan,
-        "fitted_delay": np.nan,
-        "warning_count": 0,
-        "warnings": [],
-        "exception_type": None,
-        "exception_message": None,
-        "traceback": None,
-        "simulation_directory": str(simulation_directory),
-        "result_directory": str(result_directory),
-        "runtime_seconds": np.nan,
-    }
+    result = initial_mock_result(estimator_name, simset, optset, requested_mocks,
+                                 catastrophic_threshold_days, catastrophic_threshold_percentage,
+                                 simulation_directory, result_directory)
 
     caught_warnings = []
     work_lcs = None
@@ -781,23 +607,9 @@ def run_pycs3_mocks(
         for index, label in enumerate(("A", "B")):
             lc = lcs[index]
 
-            times = np.asarray(lc.jds, dtype=float)
-            mags = np.asarray(lc.mags, dtype=float)
-            errors = np.asarray(lc.magerrs, dtype=float)
+            times, mags, errors = aligned_curve_arrays(lc, label)
 
-            if not (
-                len(times) == len(mags) == len(errors)
-            ):
-                raise ValueError(
-                    f"Curve {label} has inconsistent array lengths."
-                )
-
-            valid = (
-                np.isfinite(times)
-                & np.isfinite(mags)
-                & np.isfinite(errors)
-                & (errors > 0.0)
-            )
+            valid = valid_curve_samples(times, mags, errors)
 
             result[f"n_valid_{label}"] = int(np.sum(valid))
 
@@ -1134,125 +946,26 @@ def run_pycs3_mocks(
                 f"received shape {true_shifts.shape}."
             )
 
-        n_common = min(
-            measured_shifts.shape[0],
-            true_shifts.shape[0],
-        )
-
-        measured_shifts = measured_shifts[:n_common]
-        true_shifts = true_shifts[:n_common]
-
-        measured_delays = (
-            measured_shifts[:, 1]
-            - measured_shifts[:, 0]
-        )
-
-        true_delays = (
-            true_shifts[:, 1]
-            - true_shifts[:, 0]
-        )
-
-        delay_errors = measured_delays - true_delays
-
-        finite = (
-            np.isfinite(measured_delays)
-            & np.isfinite(true_delays)
-            & np.isfinite(delay_errors)
+        measured_delays, true_delays, delay_errors, finite = mock_pairwise_delays(
+            measured_shifts, true_shifts,
         )
 
         finite_measured = measured_delays[finite]
         finite_true = true_delays[finite]
         finite_errors = delay_errors[finite]
 
-        n_returned = int(n_common)
-        n_finite = int(np.sum(finite))
+        counts = mock_result_counts(finite, len(measured_delays), requested_mocks)
+        result.update(counts)
 
-        # Include missing result rows in the failure fraction.
-        n_failed_or_missing = max(
-            0,
-            requested_mocks - n_finite,
-        )
-
-        result.update(
-            n_returned=n_returned,
-            n_finite=n_finite,
-            n_failed_or_missing=n_failed_or_missing,
-            failure_fraction=(
-                n_failed_or_missing / requested_mocks
-            ),
-        )
-
-        if n_finite == 0:
+        if counts['n_finite'] == 0:
             result["status"] = "no_finite_mock_results"
             result["failure_stage"] = "result_collection"
             return result
 
-        error_p16, error_p50, error_p84 = np.percentile(
-            finite_errors,
-            [16.0, 50.0, 84.0],
-        )
-
-        measured_p16, measured_p50, measured_p84 = (
-            np.percentile(
-                finite_measured,
-                [16.0, 50.0, 84.0],
-            )
-        )
-
-        true_p16, true_p50, true_p84 = np.percentile(
-            finite_true,
-            [16.0, 50.0, 84.0],
-        )
-
-        median_bias = float(error_p50)
-        mean_bias = float(np.mean(finite_errors))
-
-        random_error = float(
-            0.5 * (error_p84 - error_p16)
-        )
-
-        rmse = float(
-            np.sqrt(np.mean(finite_errors**2))
-        )
-
-        total_error = float(
-            np.sqrt(
-                random_error**2
-                + median_bias**2
-            )
-        )
-
-        if catastrophic_threshold_days or catastrophic_threshold_percentage is None:
-            catastrophic_fraction = np.nan
-        else:
-            catastrophic_threshold = np.maximum(
-                float(catastrophic_threshold_days),
-                float(catastrophic_threshold_percentage) * np.abs(true_delays),
-            )
-
-            catastrophic_fraction = np.mean(
-                np.abs(delay_errors) > catastrophic_threshold
-            )
-
-        result.update(
-            status="success",
-            calibrated=True,
-            median_bias=median_bias,
-            mean_bias=mean_bias,
-            random_error=random_error,
-            total_error=total_error,
-            rmse=rmse,
-            error_p16=float(error_p16),
-            error_p50=float(error_p50),
-            error_p84=float(error_p84),
-            measured_delay_p16=float(measured_p16),
-            measured_delay_p50=float(measured_p50),
-            measured_delay_p84=float(measured_p84),
-            true_delay_p16=float(true_p16),
-            true_delay_p50=float(true_p50),
-            true_delay_p84=float(true_p84),
-            catastrophic_fraction=catastrophic_fraction,
-        )
+        result.update(mock_delay_summary(
+            finite_errors, finite_measured, finite_true,
+            catastrophic_threshold_days, catastrophic_threshold_percentage,
+        ))
 
         # Arrays are helpful for detailed plots but should generally not
         # be inserted directly into a flat pandas results table.
@@ -1268,19 +981,11 @@ def run_pycs3_mocks(
             result["generative_spline"] = generative_spline
 
     except Exception as exc:
-        result["status"] = f"{stage}_failed"
-        result["failure_stage"] = stage
-        result["exception_type"] = type(exc).__name__
-        result["exception_message"] = str(exc)
-        result["traceback"] = traceback.format_exc(limit=10)
+        record_run_failure(result, exc, stage, format_traceback=lambda limit: traceback.format_exc(limit=limit),
+                           traceback_limit=10, sequential=True)
 
     finally:
-        result["warnings"] = [
-            f"{item.category.__name__}: {item.message}"
-            for item in caught_warnings
-        ]
-        result["warning_count"] = len(result["warnings"])
-        result["runtime_seconds"] = perf_counter() - start_time
+        finalize_run_result(result, caught_warnings, start_time, lambda: perf_counter())
 
     return result
 
@@ -1291,43 +996,17 @@ def passes_mock_diagnostics(
     maximum_failure_fraction=0.20,
     maximum_catastrophic_fraction=0.20,
 ):
-    if mock_result["status"] != "success":
-        return False
-
-    if mock_result["n_finite"] < minimum_finite:
-        return False
-
-    if (
-        mock_result["failure_fraction"]
-        > maximum_failure_fraction
-    ):
-        return False
-
-    catastrophic_fraction = mock_result[
-        "catastrophic_fraction"
-    ]
-
-    if (
-        np.isfinite(catastrophic_fraction)
-        and catastrophic_fraction
-        > maximum_catastrophic_fraction
-    ):
-        return False
-
-    return True
+    return _passes_mock_diagnostics(mock_result, minimum_finite=minimum_finite,
+                                    maximum_failure_fraction=maximum_failure_fraction,
+                                    maximum_catastrophic_fraction=maximum_catastrophic_fraction, coerce=False)
 
 import numpy as np
 import pandas as pd
 
 
 def _first_scalar(value, default=np.nan):
-    """Return the first finite scalar contained in an array-like value."""
-    try:
-        array = np.asarray(value, dtype=float).ravel()
-    except (TypeError, ValueError):
-        return default
-
-    return float(array[0]) if array.size else default
+    """Return the first float, including nonfinite values, or the default."""
+    return _finite_float(value, default, require_finite=False)
 
 
 def _summarize_single_curve(times, magnitudes, errors):
@@ -1339,47 +1018,13 @@ def _summarize_single_curve(times, magnitudes, errors):
     magnitudes = np.asarray(magnitudes, dtype=float)
     errors = np.asarray(errors, dtype=float)
 
-    valid = (
-        np.isfinite(times)
-        & np.isfinite(magnitudes)
-        & np.isfinite(errors)
-        & (errors > 0.0)
-    )
+    valid = valid_curve_samples(times, magnitudes, errors)
 
     times = np.sort(times[valid])
     magnitudes = magnitudes[valid]
     errors = errors[valid]
 
-    n_points = len(times)
-
-    if n_points == 0:
-        return {
-            "n": 0,
-            "baseline": np.nan,
-            "median_cadence": np.nan,
-            "max_gap": np.nan,
-            "median_error": np.nan,
-            "median_magnitude": np.nan,
-        }
-
-    if n_points == 1:
-        baseline = 0.0
-        median_cadence = np.nan
-        max_gap = np.nan
-    else:
-        gaps = np.diff(times)
-        baseline = times[-1] - times[0]
-        median_cadence = np.median(gaps)
-        max_gap = np.max(gaps)
-
-    return {
-        "n": int(n_points),
-        "baseline": float(baseline),
-        "median_cadence": float(median_cadence),
-        "max_gap": float(max_gap),
-        "median_error": float(np.median(errors)),
-        "median_magnitude": float(np.median(magnitudes)),
-    }
+    return _summarize_filtered_curve(times, magnitudes, errors)
 
 
 def build_light_curve_feature_table(
@@ -1486,19 +1131,8 @@ def build_light_curve_feature_table(
                 )
                 continue
 
-            valid_A = (
-                np.isfinite(band_times)
-                & np.isfinite(band_magnitudes[:, 0])
-                & np.isfinite(band_errors[:, 0])
-                & (band_errors[:, 0] > 0.0)
-            )
-
-            valid_B = (
-                np.isfinite(band_times)
-                & np.isfinite(band_magnitudes[:, 1])
-                & np.isfinite(band_errors[:, 1])
-                & (band_errors[:, 1] > 0.0)
-            )
+            valid_A = valid_curve_samples(band_times, band_magnitudes[:, 0], band_errors[:, 0])
+            valid_B = valid_curve_samples(band_times, band_magnitudes[:, 1], band_errors[:, 1])
 
             stats_A = _summarize_single_curve(
                 band_times,

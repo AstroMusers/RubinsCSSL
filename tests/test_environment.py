@@ -14,3 +14,14 @@ def test_rubin_and_slsim_available():
     assert "/src/slsim/" in paths["slsim"]
     assert "lsst" in paths["lsst.afw.image"]
     assert "lsst" in paths["lsst.daf.butler"]
+
+
+def test_gaussn_helper_extra_declares_dynesty():
+    from pathlib import Path
+    import tomllib
+    from tdpy.verbosity import print
+
+    path = Path(__file__).parents[1] / 'pyproject.toml'
+    print(f'Reading from {path}...')
+    metadata = tomllib.loads(path.read_text(encoding='utf-8'))
+    assert 'dynesty' in metadata['project']['optional-dependencies']['gaussn-tools']

@@ -10,9 +10,264 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from tdpy.numerics import quadrature_pair, root_mean_square
+from tdpy.serialization import write_pickle
+from tdpy.statistics import finite_pair_mask, finite_values_mask, median_spacing, percentile_triplet, photometry_valid_mask
 
-def _finite_float(value: Any, default: float = np.nan) -> float:
-    """Return a finite scalar float when possible."""
+
+_NO_WORKER_COUNT = object()
+
+
+def record_run_failure(result, exception, stage, *, format_traceback, traceback_limit, sequential=False):
+    """Record a runner failure with its selected traceback limit."""
+    if sequential:
+        result['status'] = f'{stage}_failed'
+        result['failure_stage'] = stage
+        result['exception_type'] = type(exception).__name__
+        result['exception_message'] = str(exception)
+        result['traceback'] = format_traceback(limit=traceback_limit)
+        return
+    result.update(status=f'{stage}_failed', failure_stage=stage,
+                  exception_type=type(exception).__name__, exception_message=str(exception),
+                  traceback=format_traceback(limit=traceback_limit))
+
+
+def finalize_run_result(result, caught_warnings, start_time, clock):
+    """Record captured warnings and elapsed time in their original order."""
+    result['warnings'] = [f'{item.category.__name__}: {item.message}' for item in caught_warnings]
+    result['warning_count'] = len(result['warnings'])
+    result['runtime_seconds'] = clock() - start_time
+
+
+def initial_fit_result(estimator_name, *, optimizer_mode=None, maximum_shift=None,
+                       number_of_starts=None, selection_mode=None):
+    """Initialize a fit result with the selected runner's fields."""
+    result = {'estimator': str(estimator_name)}
+    if optimizer_mode is not None:
+        result['optimizer_mode'] = optimizer_mode
+    result.update(status='not_started', converged=False, delay=np.nan,
+                  timeshift_A=np.nan, timeshift_B=np.nan, fit_metric=np.nan)
+    if optimizer_mode is None:
+        result.update(n_A=0, n_B=0, n_valid_A=0, n_valid_B=0)
+    elif optimizer_mode == 'multistart':
+        result.update(maximum_shift=float(maximum_shift), number_of_starts_requested=int(number_of_starts),
+                      number_of_starts_converged=0, selected_start_delay=np.nan, selected_candidate_delay=np.nan,
+                      selection_mode_requested=str(selection_mode), selection_mode_used=None,
+                      candidate_start_delays=[], candidate_delays=[], candidate_fit_metrics=[], candidate_statuses=[])
+    result.update(warning_count=0, warnings=[], failure_stage=None, exception_type=None,
+                  exception_message=None, traceback=None, runtime_seconds=np.nan)
+    return result
+
+
+def initial_mock_result(estimator_name, simset, optset, requested_mocks, catastrophic_threshold_days,
+                        catastrophic_threshold_percentage, simulation_directory, result_directory,
+                        *, nworkers=_NO_WORKER_COUNT):
+    """Initialize a mock result, optionally including parallel worker fields."""
+    result = {
+        'estimator': str(estimator_name), 'simset': str(simset), 'optset': str(optset),
+        'status': 'not_started', 'mockable': False, 'calibrated': False, 'failure_stage': None,
+        'n_requested': requested_mocks, 'n_returned': 0, 'n_finite': 0,
+        'n_failed_or_missing': requested_mocks, 'failure_fraction': 1.0,
+        'median_bias': np.nan, 'mean_bias': np.nan, 'random_error': np.nan,
+        'total_error': np.nan, 'rmse': np.nan,
+        'error_p16': np.nan, 'error_p50': np.nan, 'error_p84': np.nan,
+        'measured_delay_p16': np.nan, 'measured_delay_p50': np.nan, 'measured_delay_p84': np.nan,
+        'true_delay_p16': np.nan, 'true_delay_p50': np.nan, 'true_delay_p84': np.nan,
+        'catastrophic_threshold_days': catastrophic_threshold_days,
+        'catastrophic_threshold_percentage': catastrophic_threshold_percentage,
+        'catastrophic_fraction': np.nan, 'n_valid_A': 0, 'n_valid_B': 0,
+        'fitted_timeshift_A': np.nan, 'fitted_timeshift_B': np.nan, 'fitted_delay': np.nan,
+    }
+    if nworkers is not _NO_WORKER_COUNT:
+        result.update(nworkers_requested=int(nworkers), nworkers_used=0)
+    result.update(warning_count=0, warnings=[], exception_type=None, exception_message=None, traceback=None,
+                  simulation_directory=str(simulation_directory), result_directory=str(result_directory),
+                  runtime_seconds=np.nan)
+    return result
+
+
+def assess_delay_recovery(run_result, true_delay, *, absolute_tolerance=1.0, relative_tolerance=0.05,
+                          require_delay=True):
+    """Compare a recovered delay with simulation truth, retaining the chosen missing-delay policy."""
+    assessment = {
+        'assessable': False,
+        'true_delay': float(true_delay),
+        'delay_error': np.nan,
+        'absolute_delay_error': np.nan,
+        'relative_delay_error': np.nan,
+        'tolerance': np.nan,
+        'accurate': False,
+    }
+    if not run_result.get('converged', False):
+        return assessment
+    estimated = float(run_result['delay'] if require_delay else run_result.get('delay', np.nan))
+    truth = float(true_delay)
+    if not np.isfinite(estimated) or not np.isfinite(truth):
+        return assessment
+    error = estimated - truth
+    absolute_error = abs(error)
+    tolerance = max(float(absolute_tolerance), float(relative_tolerance) * abs(truth))
+    assessment.update(
+        assessable=True,
+        delay_error=error,
+        absolute_delay_error=absolute_error,
+        relative_delay_error=absolute_error / abs(truth) if truth != 0.0 else np.nan,
+        tolerance=tolerance,
+        accurate=absolute_error <= tolerance,
+    )
+    return assessment
+
+
+def mock_pairwise_delays(measured_shifts, true_shifts):
+    """Return paired B-minus-A delays, their errors, and their joint finite mask."""
+    count = min(measured_shifts.shape[0], true_shifts.shape[0])
+    measured = measured_shifts[:count, 1] - measured_shifts[:count, 0]
+    truth = true_shifts[:count, 1] - true_shifts[:count, 0]
+    errors = measured - truth
+    finite = finite_values_mask(measured, truth, errors)
+    return measured, truth, errors, finite
+
+
+def mock_result_counts(finite, returned_count, requested_count):
+    """Count finite and missing mock results without changing the requested denominator."""
+    n_finite = int(np.sum(finite))
+    n_failed_or_missing = max(0, requested_count - n_finite)
+    return {'n_returned': int(returned_count), 'n_finite': n_finite,
+            'n_failed_or_missing': n_failed_or_missing,
+            'failure_fraction': n_failed_or_missing / requested_count}
+
+
+def passes_mock_diagnostics(mock_result, *, minimum_finite=40, maximum_failure_fraction=0.20,
+                            maximum_catastrophic_fraction=0.20, coerce=False):
+    """Check mock thresholds using the selected missing-field and numeric policies."""
+    status = mock_result.get('status') if coerce else mock_result['status']
+    if status != 'success':
+        return False
+    count = mock_result.get('n_finite', 0) if coerce else mock_result['n_finite']
+    if (int(count) < int(minimum_finite) if coerce else count < minimum_finite):
+        return False
+    failure = mock_result.get('failure_fraction', np.inf) if coerce else mock_result['failure_fraction']
+    if (float(failure) > float(maximum_failure_fraction) if coerce else failure > maximum_failure_fraction):
+        return False
+    catastrophic = (mock_result.get('catastrophic_fraction', np.nan) if coerce
+                    else mock_result['catastrophic_fraction'])
+    if np.isfinite(catastrophic) and (
+            float(catastrophic) > float(maximum_catastrophic_fraction) if coerce
+            else catastrophic > maximum_catastrophic_fraction):
+        return False
+    return True
+
+
+def mock_delay_percentiles(errors, measured, truth):
+    """Return the 16th, 50th, and 84th percentiles for each finite delay array."""
+    return tuple(percentile_triplet(values) for values in (errors, measured, truth))
+
+
+def mock_catastrophic_fraction(finite_errors, finite_true_delays, threshold_days, threshold_fraction):
+    """Return the fraction of finite mock pairs above both thresholds, or NaN if disabled."""
+    if threshold_days is None or threshold_fraction is None:
+        return np.nan
+    threshold = np.maximum(float(threshold_days), float(threshold_fraction) * np.abs(finite_true_delays))
+    return np.mean(np.abs(finite_errors) > threshold)
+
+
+def mock_delay_summary(errors, measured, truth, threshold_days, threshold_fraction, *, parallel=False):
+    """Summarize finite mock delays using the selected runner's uncertainty convention."""
+    (error_p16, error_p50, error_p84), (measured_p16, measured_p50, measured_p84), (
+        true_p16, true_p50, true_p84
+    ) = mock_delay_percentiles(errors, measured, truth)
+    median_bias = float(error_p50)
+    if not parallel:
+        mean_bias = float(np.mean(errors))
+    random_error = float(0.5 * (error_p84 - error_p16))
+    if not parallel:
+        rmse = float(root_mean_square(errors))
+    total_error = float(np.hypot(random_error, median_bias) if parallel
+                        else quadrature_pair(random_error, median_bias))
+    catastrophic_fraction = mock_catastrophic_fraction(errors, truth, threshold_days, threshold_fraction)
+    if parallel:
+        mean_bias = float(np.mean(errors))
+        rmse = float(root_mean_square(errors))
+    return {
+        'status': 'success', 'calibrated': True,
+        'median_bias': median_bias, 'mean_bias': mean_bias, 'random_error': random_error,
+        'total_error': total_error, 'rmse': rmse,
+        'error_p16': float(error_p16), 'error_p50': float(error_p50), 'error_p84': float(error_p84),
+        'measured_delay_p16': float(measured_p16), 'measured_delay_p50': float(measured_p50),
+        'measured_delay_p84': float(measured_p84), 'true_delay_p16': float(true_p16),
+        'true_delay_p50': float(true_p50), 'true_delay_p84': float(true_p84),
+        'catastrophic_fraction': catastrophic_fraction,
+    }
+
+
+def prepare_matched_curve_inputs(times, model_magnitudes, observed_magnitudes, magnitude_errors):
+    """Convert matched two-image curve inputs and retain their shape checks."""
+    if any(np.ma.is_masked(values) for values in (times, model_magnitudes, observed_magnitudes, magnitude_errors)):
+        raise ValueError('Matched curve inputs must not contain masked values.')
+    times = np.asarray(times, dtype=float)
+    model_magnitudes = np.asarray(model_magnitudes, dtype=float)
+    observed_magnitudes = np.asarray(observed_magnitudes, dtype=float)
+    magnitude_errors = np.asarray(magnitude_errors, dtype=float)
+    expected_shape = (len(times), 2)
+    for name, array in {
+        'model_magnitudes': model_magnitudes,
+        'observed_magnitudes': observed_magnitudes,
+        'magnitude_errors': magnitude_errors,
+    }.items():
+        if array.shape != expected_shape:
+            raise ValueError(f'{name} has shape {array.shape}; expected {expected_shape}.')
+    return times, model_magnitudes, observed_magnitudes, magnitude_errors
+
+
+def matched_curve_samples(times, model_magnitudes, observed_magnitudes, magnitude_errors):
+    """Return time-sorted samples valid for both model and observed curves."""
+    valid = (finite_pair_mask(times, model_magnitudes) & finite_pair_mask(observed_magnitudes, magnitude_errors)
+             & (magnitude_errors > 0.0))
+    selected = tuple(values[valid] for values in (times, model_magnitudes, observed_magnitudes, magnitude_errors))
+    order = np.argsort(selected[0])
+    return tuple(values[order] for values in selected)
+
+
+def curve_sampling_diagnostics(times):
+    """Return baseline and median cadence for time-sorted samples."""
+    if len(times) < 2:
+        return np.nan, np.nan
+    return times[-1] - times[0], median_spacing(times)
+
+
+def matched_curve_diagnostics(times, valid_times, valid_errors, image_name, *, parallel=False,
+                              sampling_diagnostics=curve_sampling_diagnostics):
+    """Summarize one matched curve using the selected constructor's conventions."""
+    diagnostics = {
+        f'n_valid_{image_name}': len(valid_times),
+        f'n_removed_{image_name}': len(times) - len(valid_times),
+    }
+    if parallel:
+        diagnostics[f'median_error_{image_name}'] = float(np.median(valid_errors))
+    baseline, median_cadence = sampling_diagnostics(valid_times)
+    if parallel and len(valid_times) >= 2:
+        baseline, median_cadence = float(baseline), float(median_cadence)
+    elif parallel:
+        baseline, median_cadence = np.nan, np.nan
+    diagnostics[f'baseline_{image_name}'] = baseline
+    diagnostics[f'median_cadence_{image_name}'] = median_cadence
+    if not parallel:
+        diagnostics[f'median_error_{image_name}'] = np.median(valid_errors) if len(valid_errors) > 0 else np.nan
+    return diagnostics
+
+
+def make_matched_curve_pair(times, model_magnitudes, observed_magnitudes, magnitude_errors,
+                            *, factory, telescope_name, ideal_name, observed_name):
+    """Construct matched ideal and observed curves using the supplied factory."""
+    ideal = factory(times, model_magnitudes, magnitude_errors,
+                    telescopename=telescope_name, object=ideal_name, verbose=False)
+    observed = factory(times, observed_magnitudes, magnitude_errors,
+                       telescopename=telescope_name, object=observed_name, verbose=False)
+    return ideal, observed
+
+
+def _finite_float(value: Any, default: float = np.nan, *, require_finite=True) -> float:
+    """Return the first float, optionally requiring it to be finite."""
     try:
         array = np.asarray(value, dtype=float).ravel()
     except (TypeError, ValueError):
@@ -20,7 +275,7 @@ def _finite_float(value: Any, default: float = np.nan) -> float:
     if array.size == 0:
         return default
     value = float(array[0])
-    return value if np.isfinite(value) else default
+    return value if not require_finite or np.isfinite(value) else default
 
 
 def _nullable_bool(value: Any):
@@ -35,66 +290,100 @@ def _nullable_bool(value: Any):
     return bool(value)
 
 
+def valid_curve_samples(times, magnitudes, errors):
+    """Return the finite-sample mask with positive magnitude uncertainties."""
+    return photometry_valid_mask(times, magnitudes, errors)
+
+
+def _curve_column(values, name):
+    if np.ma.is_masked(values):
+        raise ValueError(f'Light-curve {name} contains masked observations.')
+    return np.asarray(values, dtype=float)
+
+
+def aligned_curve_arrays(light_curve, label, *, detailed_error=False, summary_error=False):
+    """Convert curve columns to floats and retain the selected length-error wording."""
+    times = _curve_column(light_curve.jds, 'jds')
+    magnitudes = _curve_column(light_curve.mags, 'mags')
+    errors = _curve_column(light_curve.magerrs, 'magerrs')
+    if not (len(times) == len(magnitudes) == len(errors)):
+        if summary_error:
+            raise ValueError(f'Light-curve arrays have inconsistent lengths: '
+                             f'{len(times)}, {len(magnitudes)}, {len(errors)}.')
+        if detailed_error:
+            raise ValueError(f'Curve {label} has inconsistent array lengths: '
+                             f'times={len(times)}, magnitudes={len(magnitudes)}, errors={len(errors)}.')
+        raise ValueError(f'Curve {label} has inconsistent array lengths.')
+    return times, magnitudes, errors
+
+
 def _curve_arrays(light_curve: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Read finite, time-sorted arrays with positive magnitude uncertainties."""
-    times = np.asarray(light_curve.jds, dtype=float)
-    magnitudes = np.asarray(light_curve.mags, dtype=float)
-    errors = np.asarray(light_curve.magerrs, dtype=float)
+    times, magnitudes, errors = aligned_curve_arrays(light_curve, None, summary_error=True)
 
-    if not (len(times) == len(magnitudes) == len(errors)):
-        raise ValueError(
-            "Light-curve arrays have inconsistent lengths: "
-            f"{len(times)}, {len(magnitudes)}, {len(errors)}."
-        )
-
-    valid = (
-        np.isfinite(times)
-        & np.isfinite(magnitudes)
-        & np.isfinite(errors)
-        & (errors > 0.0)
-    )
+    valid = valid_curve_samples(times, magnitudes, errors)
     order = np.argsort(times[valid])
     return times[valid][order], magnitudes[valid][order], errors[valid][order]
 
 
-def _summarize_curve(light_curve: Any) -> dict[str, Any]:
-    """Summarize one light curve without applying a scientific cut."""
-    times, magnitudes, errors = _curve_arrays(light_curve)
+def _summarize_filtered_curve(times, magnitudes, errors, *, include_mean=False):
+    """Summarize finite, aligned measurements with times already sorted."""
     n_points = int(len(times))
 
     if n_points == 0:
-        return {
+        summary = {
             "n": 0,
-            "first_epoch": np.nan,
-            "last_epoch": np.nan,
             "baseline": np.nan,
             "median_cadence": np.nan,
             "max_gap": np.nan,
             "median_error": np.nan,
-            "mean_error": np.nan,
             "median_magnitude": np.nan,
         }
+        if include_mean:
+            summary["mean_error"] = np.nan
+        return summary
 
     if n_points == 1:
         baseline = 0.0
         median_cadence = np.nan
         max_gap = np.nan
     else:
-        gaps = np.diff(times)
         baseline = float(times[-1] - times[0])
-        median_cadence = float(np.median(gaps))
+        gaps, cadence = median_spacing(times, return_differences=True)
+        median_cadence = float(cadence)
         max_gap = float(np.max(gaps))
 
-    return {
+    median_error = float(np.median(errors))
+    mean_error = float(np.mean(errors)) if include_mean else None
+    median_magnitude = float(np.median(magnitudes))
+    summary = {
         "n": n_points,
-        "first_epoch": float(times[0]),
-        "last_epoch": float(times[-1]),
         "baseline": baseline,
         "median_cadence": median_cadence,
         "max_gap": max_gap,
-        "median_error": float(np.median(errors)),
-        "mean_error": float(np.mean(errors)),
-        "median_magnitude": float(np.median(magnitudes)),
+        "median_error": median_error,
+        "median_magnitude": median_magnitude,
+    }
+    if include_mean:
+        summary["mean_error"] = mean_error
+    return summary
+
+
+def _summarize_curve(light_curve: Any) -> dict[str, Any]:
+    """Summarize one light curve without applying a scientific cut."""
+    times, magnitudes, errors = _curve_arrays(light_curve)
+    summary = _summarize_filtered_curve(times, magnitudes, errors, include_mean=True)
+    n_points = summary['n']
+    return {
+        "n": n_points,
+        "first_epoch": float(times[0]) if n_points else np.nan,
+        "last_epoch": float(times[-1]) if n_points else np.nan,
+        "baseline": summary['baseline'],
+        "median_cadence": summary['median_cadence'],
+        "max_gap": summary['max_gap'],
+        "median_error": summary['median_error'],
+        "mean_error": summary['mean_error'],
+        "median_magnitude": summary['median_magnitude'],
     }
 
 
@@ -933,7 +1222,7 @@ def add_estimator_agreement(
         "spline",
         "regdiff",
     }.issubset(errors.columns):
-        denominator = np.sqrt(errors["spline"] ** 2 + errors["regdiff"] ** 2)
+        denominator = quadrature_pair(errors["spline"], errors["regdiff"])
         agreement["estimator_disagreement_sigma"] = (
             (delays["spline"] - delays["regdiff"]).abs()
             / denominator.replace(0.0, np.nan)
@@ -1248,13 +1537,9 @@ def save_successful_time_delay_systems(
         measurement_csv, index=False
     )
 
-    print(f"Writing to {systems_pickle}...")
-    with systems_pickle.open("wb") as handle:
-        pickle.dump(selected_systems, handle, protocol=pickle.HIGHEST_PROTOCOL)
+    write_pickle(systems_pickle, selected_systems, protocol=pickle.HIGHEST_PROTOCOL, narrator=print)
 
-    print(f"Writing to {ids_pickle}...")
-    with ids_pickle.open("wb") as handle:
-        pickle.dump(system_ids, handle, protocol=pickle.HIGHEST_PROTOCOL)
+    write_pickle(ids_pickle, system_ids, protocol=pickle.HIGHEST_PROTOCOL, narrator=print)
 
     criteria = dict(selection_table.attrs.get("selection_criteria", {}))
     criteria.update(

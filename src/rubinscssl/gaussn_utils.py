@@ -1,18 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from logging import config
 from typing import Any, Callable, Mapping
 
-from matplotlib.table import table
 import numpy as np
 import pandas as pd
 
 from astropy.table import Table
 from dynesty import utils as dyfunc
-
-from gaussn import utils
-
+from tdpy.numerics import has_masked_or_complex_values
+from tdpy.statistics import effective_weight_sample_size, normalize_log_weights, sum_of_products, weighted_squared_deviation_sum
 
 @dataclass(frozen=True)
 class DegradationConfig:
@@ -23,9 +20,7 @@ class DegradationConfig:
     band_col: str = "band"
     image_col: str = "image"
 
-    # For fitting_SLSN_example.ipynb:
-    # [A, tau, t0, x0, x1, c, delay, magnification]
-    delay_index: int = 2
+    delay_index: int | None = None
 
     # Number of independent random removal orders per system
     n_paths: int = 20
@@ -85,12 +80,6 @@ def structural_status(
     Check whether a two-image subset still has enough structure
     to attempt a meaningful delay fit.
     """
-    time = np.asarray(table[config.time_col], dtype=float)
-    flux = np.asarray(table[config.flux_col], dtype=float)
-    fluxerr = np.asarray(table[config.fluxerr_col], dtype=float)
-    band = np.asarray(table[config.band_col])
-    image = np.asarray(table[config.image_col])
-
     metadata = {
         "n_shared_informative_bands": 0,
         "minimum_image_count": 0,
@@ -98,6 +87,16 @@ def structural_status(
 
     if len(table) == 0:
         return False, "empty_table", metadata
+
+    columns = (config.time_col, config.flux_col, config.fluxerr_col, config.band_col, config.image_col)
+    if any(np.ma.is_masked(table[column]) for column in columns):
+        return False, "masked_values", metadata
+
+    time = np.asarray(table[config.time_col], dtype=float)
+    flux = np.asarray(table[config.flux_col], dtype=float)
+    fluxerr = np.asarray(table[config.fluxerr_col], dtype=float)
+    band = np.asarray(table[config.band_col])
+    image = np.asarray(table[config.image_col])
 
     if not (
         np.all(np.isfinite(time))
@@ -157,6 +156,27 @@ def structural_status(
 
     return True, "ok", metadata
 
+def _validate_truth_delay(value):
+    if (has_masked_or_complex_values(value) or np.ndim(value) != 0
+            or np.asarray(value).dtype.kind == "b"):
+        raise ValueError("truth delay must be an unmasked finite real scalar")
+    try:
+        delay = float(value)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError("truth delay must be an unmasked finite real scalar") from error
+    if not np.isfinite(delay):
+        raise ValueError("truth delay must be an unmasked finite real scalar")
+    return delay
+
+
+def _validate_delay_index(index):
+    if index is None:
+        raise ValueError("delay_index must be specified for the fitted model")
+    if isinstance(index, (bool, np.bool_)) or not isinstance(index, (int, np.integer)) or index < 0:
+        raise ValueError("delay_index must identify a posterior sample column")
+    return index
+
+
 def summarize_delay_posterior(
     sampler: Any,
     truth_delay: float,
@@ -165,37 +185,63 @@ def summarize_delay_posterior(
     """Summarize one GausSN Dynesty time-delay posterior."""
     results = sampler.results
 
+    delay_index = _validate_delay_index(config.delay_index)
+    truth_delay = _validate_truth_delay(truth_delay)
+    if has_masked_or_complex_values(results.samples):
+        raise ValueError("posterior samples must be unmasked real values")
     samples = np.asarray(results.samples, dtype=float)
-    delays = samples[:, config.delay_index]
+    if samples.ndim != 2 or delay_index >= samples.shape[1]:
+        raise ValueError("delay_index must identify a posterior sample column")
+    delays = samples[:, delay_index]
+    if not np.isfinite(delays).all():
+        raise ValueError("posterior delay samples must be finite")
 
     if hasattr(results, "importance_weights"):
-        weights = np.asarray(
-            results.importance_weights(),
-            dtype=float,
-        )
+        raw_weights = results.importance_weights()
+        if has_masked_or_complex_values(raw_weights):
+            raise ValueError("posterior weights must be unmasked real values")
+        weights = np.asarray(raw_weights, dtype=float)
     else:
-        weights = np.exp(
-            np.asarray(results.logwt)
-            - float(results.logz[-1])
+        if any(has_masked_or_complex_values(value) for value in (results.logwt, results.logz[-1])):
+            raise ValueError("posterior log weights and evidence must be unmasked real values")
+        log_weights = np.asarray(results.logwt, dtype=float)
+        log_evidence = float(results.logz[-1])
+        if (not np.isfinite(log_evidence) or np.isnan(log_weights).any()
+                or np.isposinf(log_weights).any() or not np.isfinite(log_weights).any()):
+            raise ValueError("posterior log weights and evidence must be valid")
+        with np.errstate(over="ignore", under="ignore"):
+            weights = np.exp(log_weights - log_evidence)
+        if not np.isfinite(weights).all() or not np.any(weights > 0):
+            with np.errstate(under="ignore"):
+                weights = np.exp(normalize_log_weights(log_weights))
+
+    if (weights.ndim != 1 or weights.shape != delays.shape or not np.isfinite(weights).all()
+            or np.any(weights < 0) or not np.any(weights > 0)):
+        raise ValueError("posterior weights must be finite, nonnegative, aligned, and nonzero")
+    with np.errstate(over="ignore"):
+        weight_sum = np.sum(weights)
+    if not np.isfinite(weight_sum):
+        weights = weights / np.max(weights)
+        weight_sum = np.sum(weights)
+    weights = weights / weight_sum
+
+    positive = weights > 0
+    if np.count_nonzero(positive) == 1:
+        q025, q16, q50, q84, q975 = np.repeat(delays[positive][0], 5)
+    else:
+        q025, q16, q50, q84, q975 = dyfunc.quantile(
+            delays[positive],
+            [0.025, 0.16, 0.50, 0.84, 0.975],
+            weights=weights[positive],
         )
 
-    weights /= np.sum(weights)
+    posterior_mean = sum_of_products(weights, delays)
 
-    q025, q16, q50, q84, q975 = dyfunc.quantile(
-        delays,
-        [0.025, 0.16, 0.50, 0.84, 0.975],
-        weights=weights,
-    )
-
-    posterior_mean = np.sum(weights * delays)
-
-    posterior_variance = np.sum(
-        weights * (delays - posterior_mean) ** 2
-    )
+    posterior_variance = weighted_squared_deviation_sum(delays, weights, posterior_mean)
     posterior_std = np.sqrt(posterior_variance)
 
     # Importance-sampling effective sample size
-    posterior_ess = 1.0 / np.sum(weights**2)
+    posterior_ess = effective_weight_sample_size(weights, normalized=True)
 
     signed_error = q50 - truth_delay
     absolute_error = abs(signed_error)
@@ -245,7 +291,8 @@ def summarize_delay_posterior(
     )
 
     constrained = bool(
-        np.isfinite(q50)
+        np.count_nonzero(positive) > 1
+        and np.isfinite(q50)
         and ci68_width
         < config.max_ci68_fraction_of_prior * prior_width
         and not touches_prior_edge
@@ -306,9 +353,15 @@ def run_degradation_experiment(
     fit_function: Callable[[Table, int], Any],
     config: DegradationConfig,
 ) -> pd.DataFrame:
+    """Run grouped removals; successful summaries do not establish sampler convergence."""
+    _validate_delay_index(config.delay_index)
     records = []
 
     sorted_system_ids = sorted(systems)
+    validated_truth_delays = {
+        system_id: _validate_truth_delay(truth_delays[system_id])
+        for system_id in sorted_system_ids
+    }
 
     for system_number, system_id in enumerate(
         sorted_system_ids
@@ -323,7 +376,7 @@ def run_degradation_experiment(
 
         original = prepare_for_gaussn(original, config)
 
-        truth_delay = float(truth_delays[system_id])
+        truth_delay = validated_truth_delays[system_id]
            
         n_initial = len(original)
         max_removed = (
